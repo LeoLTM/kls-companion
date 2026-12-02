@@ -1,5 +1,6 @@
 mod app;
 mod protocol;
+mod setup;
 mod visualizer;
 mod worker;
 
@@ -17,6 +18,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Kelly KLS Companion",
         options,
-        Box::new(|_cc| Ok(Box::new(KlsApp::new()))),
+        Box::new(|cc| Ok(Box::new(KlsApp::with_storage(cc.storage)))),
     )
 }

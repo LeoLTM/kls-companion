@@ -193,16 +193,18 @@ Decimal byte offsets into the 512-byte image; `20.7` is bit 7 of byte 20. Multi-
 
 ## 4. GUI Companion Application & Visualizers
 
-The `kls-companion` desktop application, built with `eframe`/`egui`, shows live telemetry and edits the controller configuration. It has four tabs: Dashboard, Live Chart, Parameters (OEM) and Serial Logs.
+The `kls-companion` desktop application, built with `eframe`/`egui`, shows live telemetry and edits the controller configuration. It has five tabs: Dashboard, Live Chart, Parameters (OEM), Setup Helpers and Serial Logs. Settings such as the mode and wheel size are kept between sessions.
 
 ### Key Features
-- **Telemetry Dashboard**: Battery voltage, phase current, motor RPM, controller and motor temperature, throttle and brake voltage, set/actual direction, switch and Hall states, and decoded faults. Polled about every 100 ms.
+- **Telemetry Dashboard**: Battery voltage, phase current, motor RPM, road speed (once a wheel size is set), controller and motor temperature, throttle and brake voltage, set/actual direction, switch and Hall states, and decoded faults. Polled about every 100 ms.
 - **Live Chart**: Battery voltage, phase current and RPM over the last 60 seconds, drawn with `egui_plot`.
 - **Parameter Catalog (105 Parameters)**: The fields listed in section 3 across four sub-tabs. Only fields known to the connected firmware are shown; read-only fields are marked 🔒.
   - **🚗 Vehicle**: Controller identity, voltage cut-offs (`Low Volt`, `Over Volt`), current limits (`Motor_Current%`, `Battery_Current%`), throttle and brake deadzones, throttle MAP, speed limits and speed modes, RC remote input.
   - **⚡ Motor**: Motor poles, speed sensor type (Hall, resolver or line Hall), temperature protection (`High Temp Cut`, `High Temp Resume`, `High Temp Str`), line Hall calibration and Hall angle sequences from auto-identification.
   - **🎛 Control**: FOC current loop gains (`IQ Kp/Ki`, `ID Kp/Ki`), high-speed gains (`HS_ACQR_Kp/Ki`, `HS_ACDR_Kp/Ki`), acceleration/braking ramp times, regen strength percentages, and torque-mode speed loop limits.
   - **☑ Features**: The 14 feature bits. `SW Level` and `Controller Type KIM` are read-only.
+- **Simple and Advanced Mode**: Simple mode (the default) shows only the everyday settings: identity, voltage and current limits, pedals, speed limits, temperature protection, ramps, regen and common features. Advanced mode shows every parameter, including motor and sensor setup, Hall tables and control loop gains. Staged changes to hidden parameters are announced and always listed in the write dialog.
+- **Real Units**: Next to the raw value, parameters show what it means: ramp times in seconds, pedal percentages in volts, speed percentages in RPM, RPM limits as road speed, `Max Output Fre` as the RPM it allows, and `Motor Poles` as pole pairs. The write dialog shows the same for each change.
 - **Hover Tooltips**: Hovering over a parameter's offset, label, numeric value, checkbox or read-only value shows a description; numeric fields also show the allowed range.
 - **Visualizer Panel**: Illustrative plots beside the parameter table, drawn from the staged values. They are simplified models, not measurements from the controller.
   - **Throttle & Brake Response Curves** (Vehicle, Features): Forward and reverse throttle curves from deadzones and MAP midpoint; linear brake regen curve scaled by `BRK_AD Brk %`.
@@ -211,7 +213,11 @@ The `kls-companion` desktop application, built with `eframe`/`egui`, shows live 
   - **Ramp Dynamics** (Control): Torque build-up and release for driving and braking.
   - **Thermal Foldback Curve** (Motor): Allowed current between `High Temp Str` and `High Temp Cut`, with the resume threshold.
   - **Hall Commutation Diagram** (Motor): Hall sensor sequence values at 0°, 60°, 120°, 180°, 240° and 300° electrical angle.
-- **Staged, Verified Writes**: Edits are collected and reviewed in one dialog, range-checked against the connected firmware, written as one image and verified by read-back. Writing is locked while the motor turns. Power-cycle the controller afterwards to apply the changes.
+- **Setup Helpers**:
+  - **Vehicle Speed**: Wheel diameter (mm or inches), gear ratio and km/h or mph. Converts RPM to road speed, and stages `Max Speed` from a target top speed, warning if `Max Output Fre` would prevent reaching it.
+  - **Throttle and Brake Calibration**: Measures the pedal released and fully pressed (1.5 s each, keeping the worst-case reading), suggests `Dead Low`/`Dead High` with a 5 % margin within the firmware's limits, warns if the throttle would trip `TPS Low/High Err`, and stages the values for review. Measuring the pressed throttle requires confirming that the drive wheel is off the ground.
+- **Staged, Verified Writes**: Edits are collected and reviewed in one dialog, range-checked against the connected firmware, written as one image and verified by read-back. Writing is locked while the motor turns.
+- **Power-Cycle Reminder**: After a successful write a banner says the settings are not active yet. It only goes away once the user confirms in a dialog that the controller was power-cycled, and it is kept if the app is closed first.
 - **JSON Profile Export & Import**: Profiles contain all numeric values known to the connected firmware plus the raw image, both including staged edits. Importing only stages the values that pass validation, lists the skipped ones, and does not use the raw image. Profiles from versions that used the old addressing are rejected.
 - **Serial Logs**: The most recent 500 log lines, including sent and received frames in hex.
 

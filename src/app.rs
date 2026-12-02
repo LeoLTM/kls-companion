@@ -10,18 +10,25 @@ use crate::protocol::calibration::CalImage;
 use crate::protocol::client::{ParamEdit, WriteError};
 use crate::protocol::kls::KlsTelemetry;
 use crate::protocol::oem_params::{
-    OemCategory, ParamDef, ParamProfile, changed_params, get_all_param_defs, validate_changes,
+    OemCategory, ParamDef, ParamProfile, changed_params, find_param, get_all_param_defs,
+    validate_changes,
 };
+use crate::setup::{self, Pedal, Settings, SpeedUnit};
 use crate::worker::serial::{WorkerCommand, WorkerEvent, spawn_serial_worker};
 
 const MAX_LOG_LINES: usize = 500;
 const MAX_HISTORY_SEC: f64 = 60.0;
+/// How long a pedal position is sampled by the calibration wizard.
+const CAPTURE_DURATION: Duration = Duration::from_millis(1500);
+/// Fewer telemetry samples than this means the controller is not reporting.
+const MIN_CAPTURE_SAMPLES: u32 = 5;
 
 #[derive(Debug, PartialEq)]
 enum AppTab {
     Dashboard,
     LiveChart,
     Parameters,
+    Setup,
     RawLogs,
 }
 
@@ -36,6 +43,29 @@ enum Busy {
 struct Calibration {
     base: CalImage,
     edited: CalImage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PedalPosition {
+    Released,
+    Pressed,
+}
+
+/// A pedal position being sampled by the calibration wizard.
+struct Capture {
+    pedal: Pedal,
+    position: PedalPosition,
+    started: Instant,
+    min: u8,
+    max: u8,
+    samples: u32,
+}
+
+/// Measured raw positions (0..255) of one pedal.
+#[derive(Default)]
+struct PedalMeasurement {
+    released: Option<u8>,
+    pressed: Option<u8>,
 }
 
 pub struct KlsApp {
@@ -65,9 +95,29 @@ pub struct KlsApp {
 
     raw_logs: VecDeque<String>,
     current_tab: AppTab,
+
+    /// Stored between sessions.
+    settings: Settings,
+    show_power_cycle_modal: bool,
+
+    throttle: PedalMeasurement,
+    brake: PedalMeasurement,
+    capture: Option<Capture>,
+    /// The user confirmed the drive wheel can turn freely while the throttle is pressed.
+    wheel_lifted: bool,
+    /// Top speed entered in the speed helper, in the selected unit.
+    target_speed: f64,
 }
 
 impl KlsApp {
+    pub fn with_storage(storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut app = Self::new();
+        if let Some(settings) = storage.and_then(|s| eframe::get_value(s, setup::STORAGE_KEY)) {
+            app.settings = settings;
+        }
+        app
+    }
+
     pub fn new() -> Self {
         let (tx_cmd, rx_worker_cmd) = channel();
         let (tx_worker_evt, rx_evt) = channel();
@@ -96,6 +146,13 @@ impl KlsApp {
             notice: None,
             raw_logs: VecDeque::with_capacity(MAX_LOG_LINES),
             current_tab: AppTab::Dashboard,
+            settings: Settings::default(),
+            show_power_cycle_modal: false,
+            throttle: PedalMeasurement::default(),
+            brake: PedalMeasurement::default(),
+            capture: None,
+            wheel_lifted: false,
+            target_speed: 0.0,
         }
     }
 
@@ -139,6 +196,7 @@ impl KlsApp {
                 // Never mix values of a previously connected controller with this one.
                 self.calibration = None;
                 self.telemetry = KlsTelemetry::default();
+                self.reset_pedal_wizard();
                 self.status_msg = if responding {
                     format!("Connected ({port_name})")
                 } else {
@@ -150,6 +208,7 @@ impl KlsApp {
                 self.link_ok = false;
                 self.busy = None;
                 self.show_confirm_modal = false;
+                self.capture = None;
                 self.status_msg = "Disconnected".to_string();
             }
             WorkerEvent::Link(ok) => {
@@ -175,6 +234,12 @@ impl KlsApp {
                     {
                         history.pop_front();
                     }
+                }
+                if let Some(c) = &mut self.capture {
+                    let ad = c.pedal.read(&t);
+                    c.min = c.min.min(ad);
+                    c.max = c.max.max(ad);
+                    c.samples += 1;
                 }
                 self.telemetry = t;
             }
@@ -202,11 +267,13 @@ impl KlsApp {
                 self.busy = None;
                 match result {
                     Ok(image) => {
+                        self.settings.pending_power_cycle = Some(format!(
+                            "{} (serial {})",
+                            image.module_name(),
+                            image.text(12, crate::protocol::calibration::Encoding::Hex(4))
+                        ));
                         self.set_calibration(*image);
-                        self.notify(
-                            true,
-                            "Written and verified. Power-cycle the controller to apply.".into(),
-                        );
+                        self.notify(true, "Written and verified.".into());
                     }
                     Err(e) => {
                         // After the burn command the old base no longer reflects the controller.
@@ -274,6 +341,89 @@ impl KlsApp {
         }
     }
 
+    /// Stage all `values` if every one is valid for the connected controller, otherwise none.
+    fn stage(&mut self, values: &[(&str, u32)]) -> Result<(), String> {
+        let cal = self
+            .calibration
+            .as_mut()
+            .ok_or("Read the controller first")?;
+        let mut defs = Vec::new();
+        for &(key, value) in values {
+            let def = find_param(key).ok_or_else(|| format!("unknown parameter {key}"))?;
+            def.validate(&cal.base, value)?;
+            defs.push((def, value));
+        }
+        for (def, value) in defs {
+            cal.edited.set(def.offset, def.encoding, value);
+        }
+        Ok(())
+    }
+
+    fn stage_and_report(&mut self, values: &[(&str, u32)]) {
+        match self.stage(values) {
+            Ok(()) => {
+                let list: Vec<String> = values
+                    .iter()
+                    .map(|(key, v)| {
+                        let def = find_param(key).expect("validated by stage");
+                        format!("{} = {v} {}", def.label, def.unit)
+                    })
+                    .collect();
+                self.notify(
+                    true,
+                    format!(
+                        "Staged {}. Review and write in the Parameters tab.",
+                        list.join(", ")
+                    ),
+                );
+            }
+            Err(e) => self.notify(false, format!("Not staged: {e}")),
+        }
+    }
+
+    fn reset_pedal_wizard(&mut self) {
+        self.capture = None;
+        self.throttle = PedalMeasurement::default();
+        self.brake = PedalMeasurement::default();
+        self.wheel_lifted = false;
+    }
+
+    fn measurement_mut(&mut self, pedal: Pedal) -> &mut PedalMeasurement {
+        match pedal {
+            Pedal::Throttle => &mut self.throttle,
+            Pedal::Brake => &mut self.brake,
+        }
+    }
+
+    /// Finish a pedal capture once it has run long enough.
+    fn tick_capture(&mut self) {
+        let Some(c) = &self.capture else {
+            return;
+        };
+        if c.started.elapsed() < CAPTURE_DURATION {
+            return;
+        }
+        let Some(c) = self.capture.take() else {
+            return;
+        };
+        if c.samples < MIN_CAPTURE_SAMPLES {
+            self.notify(
+                false,
+                format!(
+                    "{} measurement failed: no live data from the controller.",
+                    c.pedal.label()
+                ),
+            );
+            return;
+        }
+        // Use the worst case of the noise: highest reading at rest, lowest when pressed.
+        let m = self.measurement_mut(c.pedal);
+        match c.position {
+            PedalPosition::Released => m.released = Some(c.max),
+            PedalPosition::Pressed => m.pressed = Some(c.min),
+        }
+    }
+
     fn start_write(&mut self) {
         let Some(cal) = &self.calibration else {
             return;
@@ -296,11 +446,21 @@ impl eframe::App for KlsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.show(ctx);
     }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, setup::STORAGE_KEY, &self.settings);
+    }
+
+    /// Save often, so a pending power-cycle reminder survives a crash.
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(5)
+    }
 }
 
 impl KlsApp {
     fn show(&mut self, ctx: &egui::Context) {
         self.poll_events();
+        self.tick_capture();
         // Worker events do not wake the UI by themselves.
         ctx.request_repaint_after(Duration::from_millis(50));
 
@@ -365,6 +525,7 @@ impl KlsApp {
                     AppTab::Parameters,
                     "⚙ Parameters (OEM)",
                 );
+                ui.selectable_value(&mut self.current_tab, AppTab::Setup, "🧰 Setup Helpers");
                 ui.selectable_value(&mut self.current_tab, AppTab::RawLogs, "📜 Serial Logs");
             });
         });
@@ -385,14 +546,39 @@ impl KlsApp {
             });
         }
 
+        if let Some(controller) = self.settings.pending_power_cycle.clone() {
+            egui::TopBottomPanel::top("power_cycle_banner")
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .fill(egui::Color32::from_rgb(110, 70, 0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "⚡ Settings written to {controller} are not active yet: \
+                                 power-cycle the controller to apply them."
+                            ))
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                        );
+                        if ui.button("I have power-cycled it…").clicked() {
+                            self.show_power_cycle_modal = true;
+                        }
+                    });
+                });
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| match self.current_tab {
             AppTab::Dashboard => self.show_dashboard(ui),
             AppTab::LiveChart => self.show_live_chart(ui),
             AppTab::Parameters => self.show_parameters(ui),
+            AppTab::Setup => self.show_setup(ui),
             AppTab::RawLogs => self.show_raw_logs(ui),
         });
 
         self.show_confirm(ctx);
+        self.show_power_cycle(ctx);
     }
 }
 
@@ -468,7 +654,7 @@ impl KlsApp {
 
         let dir = |reverse: bool| if reverse { "Reverse" } else { "Forward" };
         let on = |b: bool| if b { "ON" } else { "off" };
-        let tiles: [(&str, String); 8] = [
+        let mut tiles: Vec<(&str, String)> = vec![
             ("Voltage", format!("{} V", t.battery_voltage_v)),
             ("Phase Current", format!("{} A", t.phase_current_a)),
             ("Motor RPM", format!("{} RPM", t.rpm)),
@@ -487,6 +673,9 @@ impl KlsApp {
                 format!("{} / {}", dir(t.setting_reverse), dir(t.actual_reverse)),
             ),
         ];
+        if let Some(speed) = self.settings.format_speed(t.rpm as f64) {
+            tiles.insert(3, ("Speed", speed));
+        }
         ui.horizontal_wrapped(|ui| {
             for (name, value) in &tiles {
                 ui.group(|ui| {
@@ -600,6 +789,15 @@ impl KlsApp {
             {
                 self.import_profile();
             }
+
+            ui.separator();
+            ui.selectable_value(&mut self.settings.advanced, false, "Simple")
+                .on_hover_text("Only the everyday settings: limits, pedals, speeds, ramps, regen.");
+            ui.selectable_value(&mut self.settings.advanced, true, "🔧 Advanced")
+                .on_hover_text(
+                    "All parameters, including motor and sensor setup and control loop tuning. \
+                     Wrong values can damage hardware or cause motor runaway.",
+                );
         });
 
         ui.add_space(8.0);
@@ -625,6 +823,25 @@ impl KlsApp {
             return;
         };
         let subtab = self.oem_subtab;
+        let settings = &self.settings;
+        let advanced = settings.advanced;
+
+        if !advanced {
+            let hidden = changed_params(&cal.base, &cal.edited)
+                .iter()
+                .filter(|(d, _, _)| !d.is_basic())
+                .count();
+            if hidden > 0 {
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!(
+                        "{hidden} staged change(s) to advanced parameters are hidden in simple \
+                         mode. They are listed in the write dialog."
+                    ),
+                );
+                ui.add_space(5.0);
+            }
+        }
 
         ui.horizontal_top(|ui| {
             // Left Column: OEM Parameter Table
@@ -640,7 +857,7 @@ impl KlsApp {
                                 .striped(true)
                                 .num_columns(5)
                                 .spacing([12.0, 8.0])
-                                .show(ui, |ui| param_rows(ui, subtab, cal, idle));
+                                .show(ui, |ui| param_rows(ui, subtab, cal, settings, idle));
                         });
                 },
             );
@@ -661,16 +878,20 @@ impl KlsApp {
                                 vis::draw_map_curves(ui, image);
                             }
                             OemCategory::Control => {
-                                vis::draw_pi_step_response(ui, image);
-                                ui.add_space(8.0);
-                                vis::draw_rpm_transition(ui, image);
-                                ui.add_space(8.0);
+                                if advanced {
+                                    vis::draw_pi_step_response(ui, image);
+                                    ui.add_space(8.0);
+                                    vis::draw_rpm_transition(ui, image);
+                                    ui.add_space(8.0);
+                                }
                                 vis::draw_ramp_dynamics(ui, image);
                             }
                             OemCategory::Motor => {
                                 vis::draw_thermal_foldback(ui, image);
-                                ui.add_space(8.0);
-                                vis::draw_hall_diagram(ui, image);
+                                if advanced {
+                                    ui.add_space(8.0);
+                                    vis::draw_hall_diagram(ui, image);
+                                }
                             }
                         });
                 },
@@ -711,6 +932,11 @@ impl KlsApp {
                             ui.label(if def.is_critical { "⚠" } else { "" });
                             ui.label(def.label);
                             ui.label(format!("{old} → {new} {}", def.unit));
+                            let real = |v, image| setup::real_value(def, v, image, &self.settings);
+                            match (real(*old, &cal.base), real(*new, &cal.edited)) {
+                                (Some(old), Some(new)) => ui.weak(format!("({old} → {new})")),
+                                _ => ui.label(""),
+                            };
                             ui.end_row();
                         }
                     });
@@ -741,6 +967,374 @@ impl KlsApp {
         }
     }
 
+    fn show_power_cycle(&mut self, ctx: &egui::Context) {
+        if !self.show_power_cycle_modal {
+            return;
+        }
+        let Some(controller) = self.settings.pending_power_cycle.clone() else {
+            self.show_power_cycle_modal = false;
+            return;
+        };
+        let (mut confirmed, mut later) = (false, false);
+        let response = egui::Modal::new(egui::Id::new("confirm_power_cycle")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading("Power-cycle the controller");
+            ui.label(format!(
+                "The new settings of {controller} are stored in flash, but the controller only \
+                 uses them after a restart."
+            ));
+            ui.add_space(6.0);
+            ui.label("1. Switch the controller off (key switch or main power).");
+            ui.label("2. Wait until it is completely off.");
+            ui.label("3. Switch it on again.");
+            ui.add_space(6.0);
+            ui.label("Have you done this?");
+            ui.horizontal(|ui| {
+                confirmed = ui.button("✔ Yes, I power-cycled it").clicked();
+                later = ui.button("Not yet").clicked();
+            });
+        });
+        if confirmed {
+            self.settings.pending_power_cycle = None;
+            self.log("Power cycle confirmed by the user.".into());
+        }
+        if confirmed || later || response.should_close() {
+            self.show_power_cycle_modal = false;
+        }
+    }
+
+    fn show_setup(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Setup Helpers");
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.set_max_width(720.0);
+            self.show_speed_setup(ui);
+            ui.add_space(10.0);
+            self.show_pedal_wizard(ui, Pedal::Throttle);
+            ui.add_space(10.0);
+            self.show_pedal_wizard(ui, Pedal::Brake);
+        });
+    }
+
+    fn show_speed_setup(&mut self, ui: &mut egui::Ui) {
+        let idle = self.busy.is_none() && !self.show_confirm_modal;
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("🚲 Vehicle Speed");
+            ui.weak(
+                "Converts motor RPM to road speed on the dashboard and next to the speed \
+                 parameters. Stored on this computer, not in the controller.",
+            );
+            ui.add_space(4.0);
+
+            let s = &mut self.settings;
+            egui::Grid::new("speed_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Wheel diameter (with tyre)");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut s.wheel_diameter_mm)
+                                .range(0.0..=3000.0)
+                                .speed(1.0)
+                                .max_decimals(0)
+                                .suffix(" mm"),
+                        );
+                        ui.label("=");
+                        let mut inches = s.wheel_diameter_in();
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut inches)
+                                    .range(0.0..=120.0)
+                                    .speed(0.1)
+                                    .fixed_decimals(1)
+                                    .suffix(" in"),
+                            )
+                            .changed()
+                        {
+                            s.set_wheel_diameter_in(inches);
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Gear ratio");
+                    ui.add(
+                        egui::DragValue::new(&mut s.gear_ratio)
+                            .range(0.01..=100.0)
+                            .speed(0.01)
+                            .fixed_decimals(2),
+                    )
+                    .on_hover_text(
+                        "Motor revolutions per wheel revolution. 1.00 for hub motors; for a \
+                         chain or belt drive: wheel sprocket teeth ÷ motor sprocket teeth.",
+                    );
+                    ui.end_row();
+
+                    ui.label("Speed unit");
+                    ui.horizontal(|ui| {
+                        for unit in [SpeedUnit::Kmh, SpeedUnit::Mph] {
+                            ui.selectable_value(&mut s.speed_unit, unit, unit.label());
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            if !self.settings.speed_configured() {
+                ui.label("Enter the wheel diameter to show speeds.");
+                return;
+            }
+            let unit = self.settings.speed_unit.label();
+            if let Some(speed) = self.settings.format_speed(self.telemetry.rpm as f64) {
+                ui.label(format!("Now: {speed} at {} RPM", self.telemetry.rpm));
+            }
+
+            ui.separator();
+            ui.strong("Top speed");
+            let Some(cal) = &self.calibration else {
+                ui.label("Read the controller in the Parameters tab to set its top speed here.");
+                return;
+            };
+            let image = &cal.edited;
+            let value = |key| image.value(key);
+            if let Some(max_speed) = value("max_speed") {
+                let speed = self
+                    .settings
+                    .format_speed(max_speed as f64)
+                    .unwrap_or_default();
+                ui.label(format!("Max Speed is {max_speed} RPM ({speed})."));
+            }
+            if let (Some(max_speed), Some(fwd)) = (value("max_speed"), value("max_fwd_speed_pct"))
+                && fwd < 100
+            {
+                let rpm = max_speed as f64 * fwd as f64 / 100.0;
+                let speed = self.settings.format_speed(rpm).unwrap_or_default();
+                ui.label(format!(
+                    "Max Fwd Speed % ({fwd}%) limits forward driving to {rpm:.0} RPM ({speed})."
+                ));
+            }
+
+            let target_rpm = self
+                .settings
+                .rpm_for(self.target_speed)
+                .map_or(0, |r| r.round() as u32);
+            let freq_limit = value("max_output_fre")
+                .zip(value("motor_poles"))
+                .and_then(|(hz, poles)| Some((hz, setup::max_rpm_for_frequency(hz, poles)?)));
+            let mut stage = false;
+            ui.horizontal(|ui| {
+                ui.label("Target top speed");
+                ui.add(
+                    egui::DragValue::new(&mut self.target_speed)
+                        .range(0.0..=400.0)
+                        .speed(0.5)
+                        .fixed_decimals(1)
+                        .suffix(format!(" {unit}")),
+                );
+                ui.label(format!("→ {target_rpm} RPM"));
+                stage = ui
+                    .add_enabled(
+                        idle && target_rpm > 0,
+                        egui::Button::new("Stage as Max Speed"),
+                    )
+                    .clicked();
+            });
+            if let Some((hz, limit)) = freq_limit
+                && target_rpm as f64 > limit
+            {
+                let speed = self.settings.format_speed(limit).unwrap_or_default();
+                ui.colored_label(
+                    egui::Color32::YELLOW,
+                    format!(
+                        "Max Output Fre ({hz} Hz) limits the motor to about {limit:.0} RPM \
+                         ({speed}), so this speed cannot be reached unless it is raised \
+                         (Advanced mode)."
+                    ),
+                );
+            }
+            if stage {
+                self.stage_and_report(&[("max_speed", target_rpm)]);
+            }
+        });
+    }
+
+    fn show_pedal_wizard(&mut self, ui: &mut egui::Ui, pedal: Pedal) {
+        let idle = self.busy.is_none() && !self.show_confirm_modal;
+        let (low_key, high_key) = pedal.keys();
+        let low_def = find_param(low_key).expect("pedal keys are in the catalog");
+        let high_def = find_param(high_key).expect("pedal keys are in the catalog");
+
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.heading(match pedal {
+                Pedal::Throttle => "🦶 Throttle Calibration",
+                Pedal::Brake => "🛑 Brake Pedal Calibration",
+            });
+            ui.weak(format!(
+                "Measures the pedal released and fully pressed, then suggests {} and {} with a \
+                 {:.0}% safety margin.",
+                low_def.label,
+                high_def.label,
+                setup::DEADZONE_MARGIN_PCT
+            ));
+            ui.add_space(4.0);
+
+            if let Some(cal) = &self.calibration {
+                if !low_def.available(&cal.base) {
+                    ui.label("This controller's firmware has no analog brake settings.");
+                    return;
+                }
+                if pedal == Pedal::Brake && cal.edited.value("brake_type") == Some(0) {
+                    ui.colored_label(
+                        egui::Color32::YELLOW,
+                        "Brake Type is set to None, so the brake pedal has no effect. Set it in \
+                         Parameters › Vehicle.",
+                    );
+                }
+            }
+
+            let ad = pedal.read(&self.telemetry);
+            if self.link_ok {
+                ui.add(egui::ProgressBar::new(ad as f32 / 255.0).text(format!(
+                    "Now: {:.2} V ({:.0}%)",
+                    setup::pct_to_volts(setup::ad_to_pct(ad)),
+                    setup::ad_to_pct(ad)
+                )));
+            } else {
+                ui.colored_label(egui::Color32::YELLOW, "No live data from a controller.");
+            }
+
+            if pedal == Pedal::Throttle {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "⚠ Pressing the throttle drives the motor. Lift the drive wheel off the \
+                     ground before measuring the pressed position.",
+                );
+                ui.checkbox(
+                    &mut self.wheel_lifted,
+                    "The drive wheel is off the ground and free to turn",
+                );
+            }
+
+            let capturing = self.capture.as_ref().map(|c| (c.pedal, c.position));
+            let measurement = match pedal {
+                Pedal::Throttle => &self.throttle,
+                Pedal::Brake => &self.brake,
+            };
+            let (released, pressed) = (measurement.released, measurement.pressed);
+            let mut start = None;
+            egui::Grid::new(("pedal_steps", low_key))
+                .num_columns(3)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    for (position, step, button, result) in [
+                        (
+                            PedalPosition::Released,
+                            "1. Release the pedal completely.",
+                            "Measure released",
+                            released,
+                        ),
+                        (
+                            PedalPosition::Pressed,
+                            "2. Press the pedal fully and hold it.",
+                            "Measure pressed",
+                            pressed,
+                        ),
+                    ] {
+                        ui.label(step);
+                        let allowed = self.link_ok
+                            && capturing.is_none()
+                            && (pedal == Pedal::Brake
+                                || position == PedalPosition::Released
+                                || self.wheel_lifted);
+                        if capturing == Some((pedal, position)) {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Hold still…");
+                            });
+                        } else if ui.add_enabled(allowed, egui::Button::new(button)).clicked() {
+                            start = Some(position);
+                        }
+                        ui.label(result.map_or_else(
+                            || "–".to_string(),
+                            |ad| format!("{:.2} V", setup::pct_to_volts(setup::ad_to_pct(ad))),
+                        ));
+                        ui.end_row();
+                    }
+                });
+            if let Some(position) = start {
+                self.capture = Some(Capture {
+                    pedal,
+                    position,
+                    started: Instant::now(),
+                    min: u8::MAX,
+                    max: u8::MIN,
+                    samples: 0,
+                });
+            }
+
+            let (Some(released), Some(pressed)) = (released, pressed) else {
+                return;
+            };
+            ui.separator();
+            let mut stage = None;
+            match &self.calibration {
+                None => {
+                    ui.label("Read the controller in the Parameters tab to get suggestions.");
+                }
+                Some(cal) => match setup::suggest_deadzones(
+                    released,
+                    pressed,
+                    low_def.bounds(&cal.base),
+                    high_def.bounds(&cal.base),
+                ) {
+                    Ok((low, high)) => {
+                        egui::Grid::new(("pedal_result", low_key))
+                            .num_columns(3)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                for (def, suggested) in [(low_def, low), (high_def, high)] {
+                                    let current = cal
+                                        .edited
+                                        .value(def.key)
+                                        .map_or("?".into(), |v| v.to_string());
+                                    ui.label(def.label);
+                                    ui.label(format!("{current}% → {suggested}%"));
+                                    ui.weak(format!(
+                                        "{:.2} V",
+                                        setup::pct_to_volts(suggested as f64)
+                                    ));
+                                    ui.end_row();
+                                }
+                            });
+                        if pedal == Pedal::Throttle {
+                            for warning in
+                                setup::throttle_error_warnings(released, pressed, &cal.edited)
+                            {
+                                ui.colored_label(egui::Color32::YELLOW, warning);
+                            }
+                        }
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Stage suggested values"))
+                            .clicked()
+                        {
+                            stage = Some((low, high));
+                        }
+                    }
+                    Err(e) => {
+                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                    }
+                },
+            }
+            if ui.button("Start over").clicked() {
+                *self.measurement_mut(pedal) = PedalMeasurement::default();
+            }
+            if let Some((low, high)) = stage {
+                self.stage_and_report(&[(low_key, low), (high_key, high)]);
+            }
+        });
+    }
+
     fn show_raw_logs(&mut self, ui: &mut egui::Ui) {
         ui.heading("Serial Communication Logs");
         egui::ScrollArea::vertical()
@@ -753,7 +1347,13 @@ impl KlsApp {
     }
 }
 
-fn param_rows(ui: &mut egui::Ui, category: OemCategory, cal: &mut Calibration, enabled: bool) {
+fn param_rows(
+    ui: &mut egui::Ui,
+    category: OemCategory,
+    cal: &mut Calibration,
+    settings: &Settings,
+    enabled: bool,
+) {
     for title in ["Offset", "Parameter Name", "Value", "Unit", ""] {
         ui.label(egui::RichText::new(title).strong());
     }
@@ -763,6 +1363,7 @@ fn param_rows(ui: &mut egui::Ui, category: OemCategory, cal: &mut Calibration, e
     for def in get_all_param_defs()
         .iter()
         .filter(|d| d.category == category && d.available(base))
+        .filter(|d| settings.advanced || d.is_basic())
     {
         let offset = match def.encoding {
             crate::protocol::calibration::Encoding::Bit(b) => format!("{}.{b}", def.offset),
@@ -771,7 +1372,15 @@ fn param_rows(ui: &mut egui::Ui, category: OemCategory, cal: &mut Calibration, e
         ui.label(offset).on_hover_text(def.description);
         ui.label(def.label).on_hover_text(def.description);
         ui.add_enabled_ui(enabled, |ui| edit_field(ui, def, base, edited));
-        ui.label(def.unit);
+        let real = edited
+            .get(def.offset, def.encoding)
+            .and_then(|v| setup::real_value(def, v, edited, settings));
+        ui.horizontal(|ui| {
+            ui.label(def.unit);
+            if let Some(real) = real {
+                ui.weak(format!("= {real}"));
+            }
+        });
 
         let old = base.get(def.offset, def.encoding);
         if !def.writable(base) {
@@ -817,22 +1426,43 @@ mod tests {
             )),
             ..Default::default()
         };
-        for tab in [AppTab::Dashboard, AppTab::LiveChart, AppTab::RawLogs] {
-            app.current_tab = tab;
-            let _ = ctx.run(input(), |ctx| app.show(ctx));
-        }
-        app.current_tab = AppTab::Parameters;
-        for subtab in [
-            OemCategory::Vehicle,
-            OemCategory::Motor,
-            OemCategory::Control,
-            OemCategory::Features,
-        ] {
-            app.oem_subtab = subtab;
-            for _ in 0..2 {
+        // With and without a wheel size, which adds speed hints everywhere.
+        for wheel in [0.0, 660.0] {
+            app.settings.wheel_diameter_mm = wheel;
+            app.target_speed = 500.0;
+            for tab in [
+                AppTab::Dashboard,
+                AppTab::LiveChart,
+                AppTab::Setup,
+                AppTab::RawLogs,
+            ] {
+                app.current_tab = tab;
                 let _ = ctx.run(input(), |ctx| app.show(ctx));
             }
+            app.current_tab = AppTab::Parameters;
+            for advanced in [false, true] {
+                app.settings.advanced = advanced;
+                for subtab in [
+                    OemCategory::Vehicle,
+                    OemCategory::Motor,
+                    OemCategory::Control,
+                    OemCategory::Features,
+                ] {
+                    app.oem_subtab = subtab;
+                    for _ in 0..2 {
+                        let _ = ctx.run(input(), |ctx| app.show(ctx));
+                    }
+                }
+            }
         }
+    }
+
+    fn telemetry_with_pedals(throttle: u8, brake: u8) -> WorkerEvent {
+        WorkerEvent::Telemetry(KlsTelemetry {
+            throttle,
+            brake_pedal: brake,
+            ..KlsTelemetry::default()
+        })
     }
 
     #[test]
@@ -869,5 +1499,110 @@ mod tests {
         assert!(app.calibration.is_some(), "flash untouched, keep edits");
         app.handle_event(WorkerEvent::WriteDone(Err(WriteError::Mismatch(vec![1]))));
         assert!(app.calibration.is_none());
+    }
+
+    #[test]
+    fn power_cycle_reminder_stays_until_confirmed() {
+        let image = test_image("KLS7230S", 0x0109);
+        let mut app = app_with(image.clone());
+        assert!(app.settings.pending_power_cycle.is_none());
+
+        app.handle_event(WorkerEvent::WriteDone(Ok(Box::new(image.clone()))));
+        let pending = app.settings.pending_power_cycle.clone().unwrap();
+        assert!(pending.contains("KLS7230S") && pending.contains("12345678"));
+
+        // Neither reconnecting nor a later read clears it.
+        app.handle_event(WorkerEvent::Disconnected);
+        app = KlsApp {
+            settings: app.settings.clone(),
+            ..app_with(image)
+        };
+        assert!(app.settings.pending_power_cycle.is_some());
+
+        // Opening and dismissing the dialog does not either.
+        app.show_power_cycle_modal = true;
+        render_all(&mut app);
+        assert!(app.settings.pending_power_cycle.is_some());
+        assert!(
+            app.show_power_cycle_modal,
+            "only the user closes the dialog"
+        );
+
+        // The stored state round-trips (the app is closed before the power cycle).
+        let json = serde_json::to_string(&app.settings).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored.pending_power_cycle,
+            app.settings.pending_power_cycle
+        );
+    }
+
+    #[test]
+    fn staging_is_all_or_nothing() {
+        let mut app = app_with(test_image("KLS7230S", 0x0109));
+        assert!(
+            app.stage(&[("tps_dead_low", 25), ("tps_dead_high", 200)])
+                .is_err()
+        );
+        let cal = app.calibration.as_ref().unwrap();
+        assert_eq!(cal.edited, cal.base);
+
+        app.stage(&[("tps_dead_low", 25), ("tps_dead_high", 75)])
+            .unwrap();
+        let cal = app.calibration.as_ref().unwrap();
+        assert_eq!(cal.edited.value("tps_dead_low"), Some(25));
+        assert_eq!(cal.edited.value("tps_dead_high"), Some(75));
+        assert_eq!(cal.base.value("tps_dead_low"), Some(20), "only staged");
+    }
+
+    #[test]
+    fn pedal_capture_keeps_worst_case() {
+        let mut app = app_with(test_image("KLS7230S", 0x0109));
+        let start = |app: &mut KlsApp, position| {
+            app.capture = Some(Capture {
+                pedal: Pedal::Throttle,
+                position,
+                started: Instant::now() - CAPTURE_DURATION,
+                min: u8::MAX,
+                max: u8::MIN,
+                samples: 0,
+            });
+        };
+
+        start(&mut app, PedalPosition::Released);
+        for ad in [40, 44, 41, 42, 40] {
+            app.handle_event(telemetry_with_pedals(ad, 0));
+        }
+        app.tick_capture();
+        start(&mut app, PedalPosition::Pressed);
+        for ad in [215, 212, 214, 216, 215] {
+            app.handle_event(telemetry_with_pedals(ad, 0));
+        }
+        app.tick_capture();
+        assert_eq!(app.throttle.released, Some(44));
+        assert_eq!(app.throttle.pressed, Some(212));
+        assert_eq!(app.brake.released, None);
+
+        // Too few samples: nothing is recorded.
+        start(&mut app, PedalPosition::Released);
+        app.handle_event(telemetry_with_pedals(90, 0));
+        app.tick_capture();
+        assert_eq!(app.throttle.released, Some(44));
+        assert!(app.capture.is_none());
+
+        // A new controller starts over.
+        app.handle_event(WorkerEvent::Connected {
+            port_name: "test".into(),
+            responding: true,
+        });
+        assert_eq!(app.throttle.pressed, None);
+    }
+
+    #[test]
+    fn simple_mode_hides_advanced_parameters() {
+        assert!(find_param("max_speed").unwrap().is_basic());
+        assert!(!find_param("iq_kp").unwrap().is_basic());
+        assert!(!find_param("hall_0deg").unwrap().is_basic());
+        assert!(!Settings::default().advanced, "simple mode by default");
     }
 }
