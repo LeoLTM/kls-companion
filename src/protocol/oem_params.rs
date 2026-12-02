@@ -119,6 +119,11 @@ impl ParamDef {
         matches!(self.encoding, Bit(_))
     }
 
+    /// Shown in simple mode: the everyday settings, not motor setup or loop tuning.
+    pub fn is_basic(&self) -> bool {
+        BASIC_KEYS.contains(&self.key)
+    }
+
     /// Does the connected firmware know this field?
     pub fn available(&self, image: &CalImage) -> bool {
         image.fw_version() >= self.since
@@ -157,6 +162,60 @@ impl ParamDef {
         Ok(())
     }
 }
+
+/// Parameters shown in simple mode. Everything else (motor and sensor setup, Hall tables,
+/// control loop gains, RC input, ...) is only shown in advanced mode.
+const BASIC_KEYS: &[&str] = &[
+    // Identity
+    "module_name",
+    "serial_number",
+    "sw_version",
+    "ctrl_volt",
+    // Battery and current limits
+    "low_volt",
+    "over_volt",
+    "motor_current_pct",
+    "battery_current_pct",
+    // Throttle and brake pedals
+    "tps_dead_low",
+    "tps_dead_high",
+    "tps_fwd_map",
+    "tps_rev_map",
+    "brake_type",
+    "brake_dead_low",
+    "brake_dead_high",
+    // Speed limits
+    "max_speed",
+    "max_fwd_speed_pct",
+    "max_rev_speed_pct",
+    "three_speed",
+    "midspeed_forw",
+    "midspeed_rev",
+    "lowspeed_forw",
+    "lowspeed_rev",
+    // Temperature protection
+    "high_temp_cut",
+    "high_temp_resume",
+    "high_temp_start",
+    "high_temp_weak_pct",
+    // Ramps and regen
+    "accel_time",
+    "accel_rls_time",
+    "brake_time",
+    "brake_rls_time",
+    "brk_ad_brk_pct",
+    "rls_tps_brk_pct",
+    "ntl_brk_pct",
+    "brk_sw_brk_pct",
+    "change_dir_brk_pct",
+    // Features
+    "brake_h_pedal",
+    "ntl_h_pedal",
+    "three_gears_switch",
+    "boost",
+    "cruise",
+    "anti_slip",
+];
 
 pub fn get_all_param_defs() -> &'static [ParamDef] {
     &PARAM_DEFS
@@ -770,6 +829,13 @@ mod tests {
                 assert_eq!(used[byte] & mask, 0, "{} overlaps", def.key);
                 used[byte] |= mask;
             }
+        }
+    }
+
+    #[test]
+    fn basic_keys_exist() {
+        for key in BASIC_KEYS {
+            assert!(find_param(key).is_some(), "unknown basic key {key}");
         }
     }
 
